@@ -204,7 +204,16 @@ export function analyze(files, researchFiles = []) {
 }
 
 // ---------- 스캔, 예약, 알림 ----------
-let fsys = null;
+let fsys = null, ai = null;
+
+// 점검 문제를 새 AI 세션에 넘겨 고치게 해요. 응답은 기다리지 않아요.
+function reportIssues(data) {
+  const lines = data.issues.map((i) => `- [${ISSUE_TYPES[i.type]}] ${i.text} (${i.path})`).join("\n");
+  const prompt = `Knowledge Map 점검에서 문제 ${data.issues.length}건이 나왔어요. 하나씩 확인하고 고쳐 주세요.\n` +
+    "위키 상위 페이지(하위 폴더가 있는 페이지)의 \"가리키지 않는 문서\"는 잘못 잡힌 것이니 건너뛰세요. " +
+    "파일을 지워야 하면 지우지 말고 먼저 물어보세요.\n\n" + lines;
+  return ai.sendPrompt({ prompt, sessionName: "지식 점검 문제 수정" });
+}
 let timer = null;
 let running = null;
 const listeners = new Set();
@@ -313,6 +322,7 @@ export function runScan() {
 
 export async function activate(ctx) {
   fsys = ctx?.services?.filesystem ?? null;
+  ai = ctx?.services?.ai ?? null;
   if (!fsys) return;
   // 님블을 열 때 한 번 돌고, 그 뒤 10분마다 돌아요.
   setTimeout(runScan, 5000);
@@ -387,6 +397,18 @@ function useGraph(svgRef, tipRef, data, onOpen) {
     };
     svg.addEventListener("wheel", onWheel, { passive: false });
     svg.addEventListener("dblclick", () => { zoomed = false; fit(); });
+    // 점이 아닌 곳을 끌면 화면을 옮겨요.
+    const onPan = (e) => {
+      if (e.button !== 0 || e.target.tagName === "circle") return;
+      e.preventDefault();
+      const sx = e.clientX, sy = e.clientY, ox = vb.x, oy = vb.y, s = scale();
+      zoomed = true;
+      svg.style.cursor = "grabbing";
+      const mv = (ev) => { vb.x = ox - (ev.clientX - sx) * s; vb.y = oy - (ev.clientY - sy) * s; setVB(); };
+      window.addEventListener("mousemove", mv);
+      window.addEventListener("mouseup", () => { svg.style.cursor = ""; window.removeEventListener("mousemove", mv); }, { once: true });
+    };
+    svg.addEventListener("mousedown", onPan);
     const tick = () => {
       for (const a of N) for (const b of N) {
         if (a === b) continue;
@@ -413,7 +435,7 @@ function useGraph(svgRef, tipRef, data, onOpen) {
     raf = requestAnimationFrame(tick);
     const wake = () => { if (!raf) raf = requestAnimationFrame(tick); };
     svg.addEventListener("mousedown", wake);
-    return () => { cancelAnimationFrame(raf); svg.removeEventListener("mousedown", wake); svg.removeEventListener("wheel", onWheel); };
+    return () => { cancelAnimationFrame(raf); svg.removeEventListener("mousedown", wake); svg.removeEventListener("mousedown", onPan); svg.removeEventListener("wheel", onWheel); };
   }, [data]);
 }
 
@@ -422,6 +444,7 @@ function MapPanel({ host }) {
   const [data, setData] = useState(lastResult);
   const [busy, setBusy] = useState(false);
   const [fresh, setFresh] = useState(new Set());
+  const [sent, setSent] = useState(false);
   const svgRef = useRef(null), tipRef = useRef(null);
   const open = (p) => (host?.openFile ? host.openFile(p) : console.warn("[Knowledge Map] openFile 없음", p));
 
@@ -465,9 +488,13 @@ function MapPanel({ host }) {
   return h("div", { className: "km-root" },
     h("aside", { className: "km-side" },
       h("h2", null, `지식 ${data.nodes.length}개, 연결 ${data.links.length}개`),
-      h("div", { className: "km-meta" }, "점을 누르면 파일이 열려요. 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
+      h("div", { className: "km-meta" }, "점을 누르면 파일이 열려요. 빈 곳을 끌면 화면이 옮겨지고, 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
       h("div", { className: "km-meta" }, `${new Date(data.scannedAt).toLocaleString()} 점검 (${data.ms} ms). 님블을 열 때와 10분마다 자동으로 돌아요.`),
       h("button", { onClick: refresh, disabled: busy }, busy ? "점검하는 중..." : "지금 다시 점검"),
+      ai && data.issues.length ? h("button", {
+        disabled: sent,
+        onClick: () => { setSent(true); reportIssues(data).catch((e) => { console.error("[Knowledge Map] 보고 실패", e); setSent(false); }); },
+      }, sent ? "님블에 보냈어요" : `문제 ${data.issues.length}건 고쳐 달라고 보내기`) : null,
       h("ul", { className: "km-legend" }, Object.entries(KINDS).filter(([k]) => counts[k]).map(([k, v]) =>
         h("li", { key: k }, h("i", { style: { background: v.color } }), `${v.label} ${counts[k]}`))),
       Object.keys(ISSUE_TYPES).map(section)),

@@ -1,0 +1,21 @@
+.km-root { display: flex; height: 100%; font-size: 13px; color: var(--nim-text, #222); background: var(--nim-bg, #fafafa); position: relative; }
+.km-empty { align-items: center; justify-content: center; }
+.km-side { width: 340px; flex: none; overflow: auto; padding: 12px; border-right: 1px solid var(--nim-border, #ddd); }
+.km-side h2 { font-size: 15px; margin: 0 0 4px; }
+.km-meta { color: var(--nim-text-muted, #777); margin-bottom: 8px; }
+.km-side button { padding: 4px 10px; border: 1px solid var(--nim-border, #ccc); border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+.km-legend { list-style: none; padding: 0; margin: 10px 0; }
+.km-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+.km-side details { margin: 8px 0; }
+.km-side summary { font-weight: 600; cursor: pointer; }
+.km-side ul ul, .km-side details ul { padding-left: 16px; margin: 4px 0; }
+.km-side details li { margin: 2px 0; cursor: pointer; word-break: break-all; }
+.km-side details li:hover { text-decoration: underline; }
+.km-none { color: var(--nim-text-muted, #777); cursor: default !important; text-decoration: none !important; }
+.km-new { background: #e15759; color: #fff; border-radius: 3px; padding: 0 4px; margin-right: 4px; font-size: 11px; }
+.km-graph { flex: 1; min-width: 0; height: 100%; }
+.km-link { stroke: var(--nim-text-muted, #999); stroke-opacity: .35; }
+.km-node { stroke: var(--nim-bg, #fff); stroke-width: 1; cursor: pointer; }
+.km-bad { stroke: #d00; stroke-width: 2; }
+.km-label { font-size: 10px; fill: var(--nim-text-muted, #555); pointer-events: none; }
+.km-tip { position: fixed; display: none; pointer-events: none; z-index: 1000; max-width: 380px; padding: 6px 8px; border-radius: 4px; background: #222; color: #fff; word-break: break-all; }

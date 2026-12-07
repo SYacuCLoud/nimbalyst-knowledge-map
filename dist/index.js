@@ -331,111 +331,408 @@ export async function activate(ctx) {
 export async function deactivate() { clearInterval(timer); timer = null; listeners.clear(); }
 
 // ---------- 화면 ----------
-function useGraph(svgRef, tipRef, data, onOpen) {
+function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
   useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg || !data) return;
-    while (svg.firstChild) svg.removeChild(svg.firstChild);
-    const W = svg.clientWidth || 800, H = svg.clientHeight || 600, NS = "http://www.w3.org/2000/svg";
+    const canvas = canvasRef.current;
+    if (!canvas || !data) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let W = canvas.clientWidth || 800, H = canvas.clientHeight || 600;
+    let dpr = window.devicePixelRatio || 1;
+    const resize = () => {
+      W = canvas.clientWidth || 800;
+      H = canvas.clientHeight || 600;
+      dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    };
+    resize();
+
     const bad = new Set(data.issues.filter((i) => i.type !== "count").map((i) => key(i.path)));
     const kinds = Object.keys(KINDS);
-    const N = data.nodes.map((n) => {
-      const a = (kinds.indexOf(n.kind) / kinds.length) * Math.PI * 2;
-      return { ...n, x: W / 2 + Math.cos(a) * 220 + Math.random() * 60, y: H / 2 + Math.sin(a) * 220 + Math.random() * 60, vx: 0, vy: 0, r: 3 + Math.sqrt(n.deg) * 1.6 };
+    const N = data.nodes.map((n, idx) => {
+      const a = (kinds.indexOf(n.kind) / kinds.length) * Math.PI * 2 + (idx % 17) * 0.03;
+      const rad = 180 + (idx % 7) * 18;
+      return {
+        ...n,
+        x: W / 2 + Math.cos(a) * rad,
+        y: H / 2 + Math.sin(a) * rad,
+        vx: 0, vy: 0,
+        r: 3 + Math.sqrt(n.deg) * 1.6,
+        color: KINDS[n.kind].color,
+        bad: bad.has(n.id),
+        fix: false,
+      };
     });
     const byId = new Map(N.map((n) => [n.id, n]));
     const L = data.links.map((l) => ({ s: byId.get(l.source), t: byId.get(l.target) })).filter((l) => l.s && l.t);
-    const g = document.createElementNS(NS, "g");
-    svg.appendChild(g);
-    const el = (t, p) => { const e = document.createElementNS(NS, t); for (const k in p) e.setAttribute(k, p[k]); g.appendChild(e); return e; };
-    for (const l of L) l.e = el("line", { class: "km-link" });
+    const adjNodes = new Map(N.map((n) => [n.id, [n]]));
+    const adjLinks = new Map(N.map((n) => [n.id, []]));
+    for (const l of L) {
+      adjNodes.get(l.s.id).push(l.t);
+      adjNodes.get(l.t.id).push(l.s);
+      adjLinks.get(l.s.id).push(l);
+      adjLinks.get(l.t.id).push(l);
+    }
+
+    const cs = getComputedStyle(canvas);
+    const colFg = cs.color || "#222";
+    const colBg = cs.getPropertyValue("--nim-bg").trim() || "#fff";
+    const colMuted = cs.getPropertyValue("--nim-text-muted").trim() || "#777";
     const tip = tipRef.current;
-    for (const n of N) {
-      n.c = el("circle", { r: n.r, fill: KINDS[n.kind].color, class: bad.has(n.id) ? "km-node km-bad" : "km-node" });
-      n.l = el("text", { class: "km-label" });
-      n.l.textContent = n.deg >= 20 ? n.title : "";
-      n.c.addEventListener("mousemove", (e) => {
-        tip.style.display = "block";
+
+    const cam = { x: 0, y: 0, s: 1 };
+    let k = 0, raf = 0, drawRaf = 0, zoomed = false, fixSeq = 0;
+    let dragging = null, dragStart = 0, dragSet = null, hovered = null, focused = null;
+    const pinnedSet = new Set();
+    const ownerFix = new Map();
+    const rebuildPinned = () => {
+      pinnedSet.clear();
+      ownerFix.clear();
+      for (const n of N) {
+        if (!n.fix) continue;
+        for (const nb of adjNodes.get(n.id) || []) {
+          pinnedSet.add(nb);
+          const prev = ownerFix.get(nb);
+          if (!prev || (n.fixOrder || 0) > (prev.fixOrder || 0)) ownerFix.set(nb, n);
+        }
+      }
+    };
+
+    const syncPins = () => { rebuildPinned(); onPinChange?.(N.filter((n) => n.fix).length); };
+    const toWorld = (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      return { mx, my, wx: (mx - cam.x) / cam.s, wy: (my - cam.y) / cam.s };
+    };
+    const hitTest = (wx, wy) => {
+      const pad = 4 / cam.s;
+      for (let i = N.length - 1; i >= 0; i--) {
+        const n = N[i], dx = wx - n.x, dy = wy - n.y, rr = n.r + pad;
+        if (dx * dx + dy * dy <= rr * rr) return n;
+      }
+      return null;
+    };
+    const fillTip = (n) => {
+      if (!tip) return;
+      if (!n) { tip.style.display = "none"; return; }
+      tip.textContent = "";
+      const b = document.createElement("b");
+      b.textContent = n.title;
+      tip.append(b, document.createElement("br"), `${KINDS[n.kind].label}, 연결 ${n.deg}${n.fix ? " (고정됨 · 우클릭으로 해제)" : ""}`, document.createElement("br"), n.path);
+      if (n.desc) tip.append(document.createElement("br"), n.desc);
+      tip.style.display = "block";
+    };
+
+    const step = (alpha) => {
+      const len = N.length;
+      for (let i = 0; i < len; i++) {
+        const a = N[i];
+        for (let j = i + 1; j < len; j++) {
+          const b = N[j];
+          const dx = a.x - b.x, dy = a.y - b.y, d2 = dx * dx + dy * dy + 0.01;
+          if (d2 < 30000) {
+            const f = (40 * alpha) / d2;
+            a.vx += dx * f; a.vy += dy * f;
+            b.vx -= dx * f; b.vy -= dy * f;
+          }
+        }
+      }
+      for (let i = 0; i < L.length; i++) {
+        const l = L[i];
+        const dx = l.t.x - l.s.x, dy = l.t.y - l.s.y;
+        const d = Math.sqrt(dx * dx + dy * dy) || 1;
+        // 여러 고정 주제와 겹쳐 연결된 노드는 가장 최근에 끈(고정한) 주제 쪽으로 따라가요.
+        const isDragLink = dragging && (l.s === dragging || l.t === dragging);
+        const isOwnerLink = (l.s.fix && ownerFix.get(l.t) === l.s) || (l.t.fix && ownerFix.get(l.s) === l.t);
+        const inDrag = dragSet && (dragSet.has(l.s) || dragSet.has(l.t));
+        let kLink = 0.01, rest = 50;
+        if (inDrag) { kLink = isDragLink ? 0.12 : 0.002; rest = isDragLink ? 45 : 50; }
+        else if (isOwnerLink) { kLink = 0.12; rest = 45; }
+        else if (pinnedSet.has(l.s) || pinnedSet.has(l.t)) { kLink = 0.002; }
+        const f = ((d - rest) * kLink * alpha) / d;
+        const fx = dx * f, fy = dy * f;
+        l.s.vx += fx; l.s.vy += fy;
+        l.t.vx -= fx; l.t.vy -= fy;
+      }
+      // 노드를 계속 끌고 있으면 시간이 지날수록 연결된 항목들이 주제 중심으로 모여들어요.
+      if (dragging && dragStart) {
+        const t = Math.min(1, (performance.now() - dragStart) / 2000);
+        const pull = (0.04 + 0.16 * t) * alpha;
+        const nbs = adjNodes.get(dragging.id) || [];
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i];
+          if (nb === dragging || nb.fix) continue;
+          const dx = dragging.x - nb.x, dy = dragging.y - nb.y;
+          const d = Math.sqrt(dx * dx + dy * dy) || 1;
+          const minGap = dragging.r + nb.r + 18;
+          if (d > minGap) {
+            const f = ((d - minGap) * pull) / d;
+            nb.vx += dx * f;
+            nb.vy += dy * f;
+          }
+        }
+      }
+      const cx = W / 2, cy = H / 2;
+      for (let i = 0; i < len; i++) {
+        const n = N[i];
+        if (n.fix) { n.vx = 0; n.vy = 0; continue; }
+        if (!pinnedSet.has(n) && !(dragSet && dragSet.has(n))) {
+          n.vx += (cx - n.x) * 0.003 * alpha;
+          n.vy += (cy - n.y) * 0.003 * alpha;
+        }
+        n.x += n.vx; n.y += n.vy;
+        n.vx *= 0.6; n.vy *= 0.6;
+      }
+    };
+
+    const fit = () => {
+      if (!N.length) return;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const n of N) {
+        if (n.x < x0) x0 = n.x; if (n.x > x1) x1 = n.x;
+        if (n.y < y0) y0 = n.y; if (n.y > y1) y1 = n.y;
+      }
+      const bw = Math.max(x1 - x0 + 60, 100), bh = Math.max(y1 - y0 + 60, 100);
+      const s = Math.min(W / bw, H / bh);
+      cam.s = s;
+      cam.x = (W - bw * s) / 2 - (x0 - 30) * s;
+      cam.y = (H - bh * s) / 2 - (y0 - 30) * s;
+    };
+
+    const drawNode = (n, hi) => {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+      ctx.fillStyle = n.color;
+      ctx.fill();
+      if (n.fix) {
+        ctx.save();
+        ctx.setLineDash([3, 2]);
+        ctx.strokeStyle = n.bad ? "#d00" : colFg;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = n.bad ? "#d00" : colBg;
+        ctx.lineWidth = n.bad ? 2 : (hi ? 1.5 : 1);
+        ctx.stroke();
+      }
+    };
+
+    const draw = () => {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      ctx.translate(cam.x, cam.y);
+      ctx.scale(cam.s, cam.s);
+
+      // 기본 선 한 번에 그리기
+      ctx.beginPath();
+      for (let i = 0; i < L.length; i++) {
+        const l = L[i];
+        ctx.moveTo(l.s.x, l.s.y);
+        ctx.lineTo(l.t.x, l.t.y);
+      }
+      ctx.strokeStyle = colMuted;
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = focused ? 0.08 : 0.35;
+      ctx.stroke();
+
+      // 기본 노드와 라벨
+      ctx.globalAlpha = focused ? 0.14 : 1;
+      for (let i = 0; i < N.length; i++) drawNode(N[i], false);
+      ctx.font = "10px system-ui, sans-serif";
+      ctx.fillStyle = colMuted;
+      for (let i = 0; i < N.length; i++) {
+        const n = N[i];
+        if (n.deg >= 20 || n.fix) ctx.fillText(n.title, n.x + n.r + 2, n.y + 3);
+      }
+
+      // 강조된 선, 이웃 노드, 라벨을 맨 위에 선명하게 그리기
+      if (focused) {
+        ctx.globalAlpha = 1;
+        const hLinks = adjLinks.get(focused.id) || [];
+        ctx.beginPath();
+        for (let i = 0; i < hLinks.length; i++) {
+          const l = hLinks[i];
+          ctx.moveTo(l.s.x, l.s.y);
+          ctx.lineTo(l.t.x, l.t.y);
+        }
+        ctx.strokeStyle = colFg;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        const hNodes = adjNodes.get(focused.id) || [];
+        for (let i = 0; i < hNodes.length; i++) drawNode(hNodes[i], true);
+        ctx.font = "600 10px system-ui, sans-serif";
+        ctx.fillStyle = colFg;
+        for (let i = 0; i < hNodes.length; i++) {
+          const n = hNodes[i];
+          ctx.fillText(n.title, n.x + n.r + 2, n.y + 3);
+        }
+      }
+      ctx.globalAlpha = 1;
+    };
+
+    const scheduleDraw = () => {
+      if (raf || drawRaf) return;
+      drawRaf = requestAnimationFrame(() => { drawRaf = 0; draw(); });
+    };
+    const tick = () => {
+      step(k);
+      if (dragging && dragStart) k = Math.max(k, 0.38);
+      else k *= 0.96;
+      draw();
+      raf = k > 0.02 ? requestAnimationFrame(tick) : 0;
+    };
+    const wake = () => {
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+
+    // 초반에 심하게 엉키는 구간만 메모리에서 먼저 풀고, 나머지는 화면에서 부드럽게 출렁이며 자리 잡아요.
+    let pre = 1;
+    for (let i = 0; i < 80; i++) { step(pre); pre *= 0.99; }
+    fit();
+    k = 0.55;
+    wake();
+
+    const onMove = (e) => {
+      if (dragging) return;
+      const { wx, wy } = toWorld(e);
+      const hit = hitTest(wx, wy);
+      if (hit !== hovered) {
+        hovered = hit;
+        focused = hit;
+        canvas.style.cursor = hit ? "pointer" : "";
+        fillTip(hit);
+        scheduleDraw();
+      }
+      if (hit && tip) {
         tip.style.left = e.clientX + 14 + "px";
         tip.style.top = e.clientY + 14 + "px";
-        tip.textContent = "";
-        const b = document.createElement("b");
-        b.textContent = n.title;
-        tip.append(b, document.createElement("br"), `${KINDS[n.kind].label}, 연결 ${n.deg}`, document.createElement("br"), n.path);
-        if (n.desc) tip.append(document.createElement("br"), n.desc);
-      });
-      n.c.addEventListener("mouseleave", () => { tip.style.display = "none"; });
-      n.c.addEventListener("mousedown", (e) => {
-        const sx = e.clientX, sy = e.clientY, ox = n.x, oy = n.y;
+      }
+    };
+    const onLeave = () => {
+      if (dragging) return;
+      if (hovered || focused) { hovered = null; focused = null; fillTip(null); scheduleDraw(); }
+      canvas.style.cursor = "";
+    };
+    const onContext = (e) => {
+      const { wx, wy } = toWorld(e);
+      const hit = hitTest(wx, wy);
+      if (!hit || !hit.fix) return;
+      e.preventDefault();
+      hit.fix = false;
+      hit.vx = 0; hit.vy = 0;
+      syncPins();
+      if (hovered === hit) fillTip(hit);
+      k = Math.max(k, 0.35);
+      wake();
+    };
+    const onDown = (e) => {
+      if (e.button !== 0) return;
+      const { wx, wy } = toWorld(e);
+      const hit = hitTest(wx, wy);
+      if (hit) {
+        const sx = e.clientX, sy = e.clientY, ox = hit.x, oy = hit.y;
         let moved = false;
-        const mv = (ev) => { moved ||= Math.hypot(ev.clientX - sx, ev.clientY - sy) > 3; n.x = ox + (ev.clientX - sx) * scale(); n.y = oy + (ev.clientY - sy) * scale(); n.fix = true; k = Math.max(k, 0.3); };
-        const up = () => { n.fix = false; window.removeEventListener("mousemove", mv); if (!moved) onOpen(n.path); };
+        dragging = hit;
+        focused = hit;
+        scheduleDraw();
+        const mv = (ev) => {
+          if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) <= 3) return;
+          if (!moved) {
+            dragStart = performance.now();
+            dragSet = new Set(adjNodes.get(hit.id) || []);
+            hit.fix = true;
+            hit.fixOrder = ++fixSeq;
+            syncPins();
+            fillTip(hit);
+          }
+          moved = true;
+          zoomed = true;
+          const nx = ox + (ev.clientX - sx) / cam.s;
+          const ny = oy + (ev.clientY - sy) / cam.s;
+          const ddx = nx - hit.x, ddy = ny - hit.y;
+          hit.x = nx; hit.y = ny;
+          // 연결된 이웃도 함께 딸려와요. 연결이 많은 허브 노드는 덜 끌려와서 전체 배치가 무너지지 않아요.
+          for (const nb of adjNodes.get(hit.id) || []) {
+            if (nb === hit || nb.fix) continue;
+            const w = 0.45 / (1 + nb.deg * 0.04);
+            nb.x += ddx * w; nb.y += ddy * w;
+          }
+          hit.vx = 0; hit.vy = 0;
+          k = Math.max(k, 0.45);
+          wake();
+        };
+        const up = (ev) => {
+          window.removeEventListener("mousemove", mv);
+          dragging = null;
+          dragStart = 0;
+          dragSet = null;
+          const p = toWorld(ev);
+          const nowHit = hitTest(p.wx, p.wy);
+          hovered = nowHit;
+          focused = nowHit;
+          fillTip(nowHit);
+          scheduleDraw();
+          if (!moved) onOpen(hit.path);
+        };
         window.addEventListener("mousemove", mv);
         window.addEventListener("mouseup", up, { once: true });
-      });
-    }
-    let k = 1, raf = 0, zoomed = false;
-    const vb = { x: 0, y: 0, w: W, h: H };
-    const scale = () => vb.w / (svg.clientWidth || W);
-    const setVB = () => svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
-    // 사용자가 휠로 확대하기 전까지는 그림 전체가 보이게 맞춰요.
-    const fit = () => {
-      if (zoomed || !N.length) return;
-      const xs = N.map((n) => n.x), ys = N.map((n) => n.y);
-      const x0 = Math.min(...xs) - 20, y0 = Math.min(...ys) - 20, w = Math.max(...xs) - x0 + 20, h = Math.max(...ys) - y0 + 20;
-      const r = Math.max(w / W, h / H);
-      Object.assign(vb, { w: W * r, h: H * r, x: x0 - (W * r - w) / 2, y: y0 - (H * r - h) / 2 });
-      setVB();
+      } else {
+        e.preventDefault();
+        const sx = e.clientX, sy = e.clientY, ox = cam.x, oy = cam.y;
+        zoomed = true;
+        canvas.style.cursor = "grabbing";
+        const mv = (ev) => { cam.x = ox + (ev.clientX - sx); cam.y = oy + (ev.clientY - sy); scheduleDraw(); };
+        window.addEventListener("mousemove", mv);
+        window.addEventListener("mouseup", () => { canvas.style.cursor = ""; window.removeEventListener("mousemove", mv); }, { once: true });
+      }
     };
     const onWheel = (e) => {
       e.preventDefault();
       zoomed = true;
-      const f = e.deltaY > 0 ? 1.15 : 1 / 1.15, rect = svg.getBoundingClientRect();
-      const px = vb.x + ((e.clientX - rect.left) / rect.width) * vb.w, py = vb.y + ((e.clientY - rect.top) / rect.height) * vb.h;
-      Object.assign(vb, { x: px - (px - vb.x) * f, y: py - (py - vb.y) * f, w: vb.w * f, h: vb.h * f });
-      setVB();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      const f = e.deltaY > 0 ? 1 / 1.15 : 1.15;
+      cam.x = mx - (mx - cam.x) * f;
+      cam.y = my - (my - cam.y) * f;
+      cam.s *= f;
+      scheduleDraw();
     };
-    svg.addEventListener("wheel", onWheel, { passive: false });
-    svg.addEventListener("dblclick", () => { zoomed = false; fit(); });
-    // 점이 아닌 곳을 끌면 화면을 옮겨요.
-    const onPan = (e) => {
-      if (e.button !== 0 || e.target.tagName === "circle") return;
-      e.preventDefault();
-      const sx = e.clientX, sy = e.clientY, ox = vb.x, oy = vb.y, s = scale();
-      zoomed = true;
-      svg.style.cursor = "grabbing";
-      const mv = (ev) => { vb.x = ox - (ev.clientX - sx) * s; vb.y = oy - (ev.clientY - sy) * s; setVB(); };
-      window.addEventListener("mousemove", mv);
-      window.addEventListener("mouseup", () => { svg.style.cursor = ""; window.removeEventListener("mousemove", mv); }, { once: true });
+    const onDblClick = () => { zoomed = false; fit(); scheduleDraw(); };
+
+    canvas.addEventListener("mousemove", onMove);
+    canvas.addEventListener("mouseleave", onLeave);
+    canvas.addEventListener("contextmenu", onContext);
+    canvas.addEventListener("mousedown", onDown);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("dblclick", onDblClick);
+
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { resize(); if (!zoomed) fit(); scheduleDraw(); }) : null;
+    ro?.observe(canvas);
+
+    if (unpinRef) {
+      unpinRef.current = () => {
+        for (const n of N) if (n.fix) { n.fix = false; n.vx = 0; n.vy = 0; }
+        syncPins();
+        k = Math.max(k, 0.4);
+        wake();
+      };
+    }
+    syncPins();
+    return () => {
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(drawRaf);
+      ro?.disconnect();
+      if (unpinRef) unpinRef.current = null;
+      canvas.removeEventListener("mousemove", onMove);
+      canvas.removeEventListener("mouseleave", onLeave);
+      canvas.removeEventListener("contextmenu", onContext);
+      canvas.removeEventListener("mousedown", onDown);
+      canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("dblclick", onDblClick);
     };
-    svg.addEventListener("mousedown", onPan);
-    const tick = () => {
-      for (const a of N) for (const b of N) {
-        if (a === b) continue;
-        const dx = a.x - b.x, dy = a.y - b.y, d = dx * dx + dy * dy + 0.01;
-        if (d < 30000) { a.vx += (dx / d) * 40 * k; a.vy += (dy / d) * 40 * k; }
-      }
-      for (const l of L) {
-        const dx = l.t.x - l.s.x, dy = l.t.y - l.s.y, d = Math.hypot(dx, dy) || 1, f = (d - 50) * 0.01 * k;
-        l.s.vx += (dx / d) * f; l.s.vy += (dy / d) * f; l.t.vx -= (dx / d) * f; l.t.vy -= (dy / d) * f;
-      }
-      for (const n of N) {
-        n.vx += (W / 2 - n.x) * 0.003 * k; n.vy += (H / 2 - n.y) * 0.003 * k;
-        if (!n.fix) { n.x += n.vx; n.y += n.vy; }
-        n.vx *= 0.6; n.vy *= 0.6;
-        n.c.setAttribute("cx", n.x); n.c.setAttribute("cy", n.y);
-        n.l.setAttribute("x", n.x + n.r + 2); n.l.setAttribute("y", n.y + 3);
-      }
-      for (const l of L) { l.e.setAttribute("x1", l.s.x); l.e.setAttribute("y1", l.s.y); l.e.setAttribute("x2", l.t.x); l.e.setAttribute("y2", l.t.y); }
-      k *= 0.99;
-      fit();
-      // 식으면 멈춰서 CPU 를 쓰지 않아요. 끌면 다시 움직여요.
-      raf = k > 0.02 ? requestAnimationFrame(tick) : 0;
-    };
-    raf = requestAnimationFrame(tick);
-    const wake = () => { if (!raf) raf = requestAnimationFrame(tick); };
-    svg.addEventListener("mousedown", wake);
-    return () => { cancelAnimationFrame(raf); svg.removeEventListener("mousedown", wake); svg.removeEventListener("mousedown", onPan); svg.removeEventListener("wheel", onWheel); };
   }, [data]);
 }
 
@@ -445,7 +742,8 @@ function MapPanel({ host }) {
   const [busy, setBusy] = useState(false);
   const [fresh, setFresh] = useState(new Set());
   const [sent, setSent] = useState(false);
-  const svgRef = useRef(null), tipRef = useRef(null);
+  const [pinnedCount, setPinnedCount] = useState(0);
+  const svgRef = useRef(null), tipRef = useRef(null), unpinRef = useRef(null);
   const open = (p) => (host?.openFile ? host.openFile(p) : console.warn("[Knowledge Map] openFile 없음", p));
 
   const refresh = () => { setBusy(true); runScan().finally(() => setBusy(false)); };
@@ -461,7 +759,7 @@ function MapPanel({ host }) {
     setFresh((prev) => new Set([...prev, ...data.issues.filter((i) => !ack.has(i.key)).map((i) => i.key)]));
     saveSet(ACK_KEY, data.issues);
   }, [data]);
-  useGraph(svgRef, tipRef, data, open);
+  useGraph(svgRef, tipRef, data, open, setPinnedCount, unpinRef);
 
   if (!data) return h("div", { className: "km-root km-empty" }, fsys ? "점검하는 중이에요..." : "확장이 아직 켜지지 않았어요.");
   if (!data.nodes.length) {
@@ -488,9 +786,10 @@ function MapPanel({ host }) {
   return h("div", { className: "km-root" },
     h("aside", { className: "km-side" },
       h("h2", null, `지식 ${data.nodes.length}개, 연결 ${data.links.length}개`),
-      h("div", { className: "km-meta" }, "점을 누르면 파일이 열려요. 빈 곳을 끌면 화면이 옮겨지고, 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
+      h("div", { className: "km-meta" }, "점을 누르면 파일이 열려요. 점을 끌면 그 자리에 고정되고, 우클릭하면 고정이 풀려요. 빈 곳을 끌면 화면이 옮겨지고, 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
       h("div", { className: "km-meta" }, `${new Date(data.scannedAt).toLocaleString()} 점검 (${data.ms} ms). 님블을 열 때와 10분마다 자동으로 돌아요.`),
       h("button", { onClick: refresh, disabled: busy }, busy ? "점검하는 중..." : "지금 다시 점검"),
+      pinnedCount ? h("button", { onClick: () => unpinRef.current?.(), style: { marginLeft: "6px" } }, `고정 풀기 (${pinnedCount})`) : null,
       ai && data.issues.length ? h("button", {
         disabled: sent,
         onClick: () => { setSent(true); reportIssues(data).catch((e) => { console.error("[Knowledge Map] 보고 실패", e); setSent(false); }); },
@@ -498,7 +797,7 @@ function MapPanel({ host }) {
       h("ul", { className: "km-legend" }, Object.entries(KINDS).filter(([k]) => counts[k]).map(([k, v]) =>
         h("li", { key: k }, h("i", { style: { background: v.color } }), `${v.label} ${counts[k]}`))),
       Object.keys(ISSUE_TYPES).map(section)),
-    h("svg", { ref: svgRef, className: "km-graph" }),
+    h("canvas", { ref: svgRef, className: "km-graph" }),
     h("div", { ref: tipRef, className: "km-tip" }));
 }
 

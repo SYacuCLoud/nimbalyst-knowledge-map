@@ -31,6 +31,9 @@ assert.equal(types("broken").length, 2, "[[nope]] 과 없는 위키 id");
 assert.ok(!types("broken").some((t) => /0\|1|fenced/.test(t)), "코드 안 [[ ]] 는 링크가 아니에요");
 assert.deepEqual(r.outside.map((o) => o.target), [M + "\\gone.md", W + "\\docs\\nope.md"]);
 assert.deepEqual(types("unindexed").length, 1);
+assert.deepEqual(types("name"), [], "name 이 없거나 파일 이름과 같으면 문제가 아니에요");
+const nm = m.analyze([{ path: M + "\\MEMORY.md", text: "- [d](d.md)\n" }, { path: M + "\\d.md", text: "---\nname: dd\n---\n" }]).issues;
+assert.deepEqual(nm.filter((i) => i.type === "name").map((i) => i.text), ["d.md 의 name 은 dd 이에요"]);
 assert.ok(types("count").some((t) => t.includes("제목은 2건인데 실제 항목은 1건")));
 assert.ok(types("count").some((t) => t.includes("INDEX-REFERENCE.md 항목을 2건")));
 

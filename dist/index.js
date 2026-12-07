@@ -36,6 +36,7 @@ const ISSUE_TYPES = {
   broken: "끊어진 링크",
   unindexed: "메모리 색인에 빠진 메모리",
   count: "색인 건수와 실제 수가 다른 곳",
+  name: "frontmatter name 과 파일 이름이 다른 메모리",
   orphan: "아무 데서도 가리키지 않는 문서",
 };
 
@@ -162,6 +163,8 @@ export function analyze(files, researchFiles = []) {
   const issues = [];
   const add = (type, text, path, k = text) => { if (!issues.some((i) => i.key === type + "|" + k)) issues.push({ type, key: type + "|" + k, text, path }); };
   for (const b of broken) add("broken", `${baseOf(b.from)} → ${b.label} (${b.why})`, b.from);
+  // [[이름]] 링크는 파일 이름으로 찾아요. name 이 다르면 그 name 으로 건 링크가 끊어져요.
+  for (const n of nodes.values()) if (n.kind.startsWith("memory") && n.named && n.title !== stemOf(n.path)) add("name", `${baseOf(n.path)} 의 name 은 ${n.title} 이에요`, n.path);
   // MEMORY.md 가 없으면 색인을 쓰지 않는 워크스페이스라 색인 점검을 건너뛰어요.
   if (top) {
     for (const n of nodes.values()) if (n.kind === "memory") add("unindexed", `${n.title} 이 색인(${indexNames}) 어디에도 없어요`, n.path);

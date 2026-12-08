@@ -378,6 +378,27 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
       adjLinks.get(l.s.id).push(l);
       adjLinks.get(l.t.id).push(l);
     }
+    // 연결이 많은 노드부터 넓게 퍼지며, 이미 놓인 이웃들의 가운데 근처에 놓아요. 처음부터 도착 자리 가까이에서 시작해 멀리 끌려가지 않아요.
+    {
+      const placed = new Set();
+      for (const root of [...N].sort((a, b) => b.deg - a.deg)) {
+        if (placed.has(root)) continue;
+        placed.add(root); // 무리의 첫 노드는 종류별 원 위 자리를 그대로 써요
+        const q = [root];
+        for (let qi = 0; qi < q.length; qi++) {
+          for (const nb of adjNodes.get(q[qi].id)) {
+            if (placed.has(nb)) continue;
+            let sx = 0, sy = 0, c = 0;
+            for (const m of adjNodes.get(nb.id)) if (m !== nb && placed.has(m)) { sx += m.x; sy += m.y; c++; }
+            const a = placed.size * 2.399, rr = 30 + (placed.size % 3) * 12; // 황금각으로 돌려 겹치지 않게 놓아요
+            nb.x = sx / c + Math.cos(a) * rr;
+            nb.y = sy / c + Math.sin(a) * rr;
+            placed.add(nb);
+            q.push(nb);
+          }
+        }
+      }
+    }
 
     const cs = getComputedStyle(canvas);
     const colFg = cs.color || "#222";
@@ -581,14 +602,39 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
       if (raf || drawRaf) return;
       drawRaf = requestAnimationFrame(() => { drawRaf = 0; draw(); });
     };
+    // 자리를 잡은 뒤에도 노드가 제자리 둘레를 천천히 떠다녀요. 물리 계산 없이 위치만 흔들어서 CPU 를 거의 안 써요.
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    let idleRaf = 0, idleStart = 0;
+    const idle = (now) => {
+      idleRaf = requestAnimationFrame(idle);
+      if (!canvas.offsetParent) return; // 패널이 숨으면 쉬어요
+      if (!idleStart) idleStart = now;
+      const t = now / 1000;
+      const amp = 3 * Math.min(1, (now - idleStart) / 1000); // 처음 1초는 흔들림을 서서히 키워 툭 튀지 않아요
+      for (let i = 0; i < N.length; i++) {
+        const n = N[i];
+        if (n.fix || n === dragging) continue;
+        if (n.bx === undefined) { n.bx = n.x; n.by = n.y; n.ph = i * 2.399; n.sp = 0.35 + (i % 5) * 0.07; }
+        n.x = n.bx + Math.sin(t * n.sp + n.ph) * amp;
+        n.y = n.by + Math.cos(t * n.sp * 0.8 + n.ph * 1.3) * amp;
+      }
+      draw();
+    };
     const tick = () => {
       step(k);
       if (dragging && dragStart) k = Math.max(k, 0.38);
       else k *= 0.96;
       draw();
       raf = k > 0.02 ? requestAnimationFrame(tick) : 0;
+      if (!raf && !calm && !idleRaf) idleRaf = requestAnimationFrame(idle);
     };
     const wake = () => {
+      if (idleRaf) {
+        cancelAnimationFrame(idleRaf);
+        idleRaf = 0;
+        idleStart = 0;
+        for (const n of N) n.bx = undefined; // 물리 계산이 다시 위치를 맡고, 멈추면 새 자리를 기준으로 떠다녀요
+      }
       if (!raf) raf = requestAnimationFrame(tick);
     };
 
@@ -728,6 +774,7 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
     return () => {
       cancelAnimationFrame(raf);
       cancelAnimationFrame(drawRaf);
+      cancelAnimationFrame(idleRaf);
       ro?.disconnect();
       if (unpinRef) unpinRef.current = null;
       canvas.removeEventListener("mousemove", onMove);

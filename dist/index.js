@@ -215,7 +215,8 @@ function reportIssues(data) {
   const prompt = `Knowledge Map 점검에서 문제 ${data.issues.length}건이 나왔어요. 하나씩 확인하고 고쳐 주세요.\n` +
     "위키 상위 페이지(하위 폴더가 있는 페이지)의 \"가리키지 않는 문서\"는 잘못 잡힌 것이니 건너뛰세요. " +
     "파일을 지워야 하면 지우지 말고 먼저 물어보세요.\n\n" + lines;
-  return ai.sendPrompt({ prompt, sessionName: "지식 점검 문제 수정" });
+  // 님블 호스트가 workspacePath 없이는 세션을 만들지 않아요(SDK 타입에는 아직 없는 인자).
+  return ai.sendPrompt({ prompt, sessionName: "지식 점검 문제 수정", workspacePath: workspace() });
 }
 let timer = null;
 let running = null;

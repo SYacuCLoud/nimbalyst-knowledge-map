@@ -207,6 +207,7 @@ export function analyze(files, researchFiles = []) {
 }
 
 // ---------- 스캔, 예약, 알림 ----------
+const EXT_ID = "com.syacucloud.knowledge-map";
 let fsys = null, ai = null;
 
 // 점검 문제를 새 AI 세션에 넘겨 고치게 해요. 응답은 기다리지 않아요.
@@ -307,6 +308,17 @@ function notifyNew(result) {
   }
 }
 
+// 패널 아이콘 배지에 미연결(아무 데서도 가리키지 않는) 문서 수를 보여 줘요. 0이면 배지를 지워요.
+// 렌더러는 열린 패널에만 배지를 달 수 있어서, 백엔드 모듈(dist/badge.js)에 맡겨요.
+function setBadge(r) {
+  const value = r.issues.filter((i) => i.type === "orphan").length;
+  Promise.resolve()
+    .then(() => globalThis.window.electronAPI.invoke("extensions:ai-call-backend-tool", {
+      toolName: "knowledge-map.set_badge", args: { value }, workspacePath: workspace(), callerExtensionId: EXT_ID,
+    }))
+    .catch((e) => console.warn("[Knowledge Map] 배지 실패", e?.message));
+}
+
 export function runScan() {
   if (!fsys) return Promise.resolve(lastResult());
   if (!running) {
@@ -315,6 +327,7 @@ export function runScan() {
         last = r;
         try { localStorage.setItem(storeKey(LAST_KEY), JSON.stringify(r)); } catch {}
         notifyNew(r);
+        setBadge(r);
         for (const l of listeners) l(r);
         return r;
       })

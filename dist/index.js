@@ -415,7 +415,6 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
 
     const cs = getComputedStyle(canvas);
     const colFg = cs.color || "#222";
-    const colBg = cs.getPropertyValue("--nim-bg").trim() || "#fff";
     const colMuted = cs.getPropertyValue("--nim-text-muted").trim() || "#777";
     const tip = tipRef.current;
 
@@ -538,42 +537,80 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
       cam.y = (H - bh * s) / 2 - (y0 - 30) * s;
     };
 
-    const drawNode = (n, hi) => {
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
-      ctx.fillStyle = n.color;
-      ctx.fill();
-      if (n.fix) {
-        ctx.save();
-        ctx.setLineDash([3, 2]);
-        ctx.strokeStyle = n.bad ? "#d00" : colFg;
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-        ctx.restore();
-      } else {
-        ctx.strokeStyle = n.bad ? "#d00" : colBg;
-        ctx.lineWidth = n.bad ? 2 : (hi ? 1.5 : 1);
-        ctx.stroke();
-      }
+    // 색마다 빛무리와 광택이 든 구슬 그림을 한 번만 만들어 두고 찍어요. 노드마다 그라데이션이나 shadowBlur 를 그리는 것보다 훨씬 싸요.
+    const sprites = new Map();
+    const SPR = 64, CORE = 15; // 그림 한 변, 구슬 반지름
+    const sprite = (color) => {
+      let c = sprites.get(color);
+      if (c) return c;
+      c = document.createElement("canvas");
+      c.width = c.height = SPR;
+      const g = c.getContext("2d"), m = SPR / 2;
+      const glow = g.createRadialGradient(m, m, CORE * 0.6, m, m, m);
+      glow.addColorStop(0, color + "88");
+      glow.addColorStop(1, color + "00");
+      g.fillStyle = glow;
+      g.fillRect(0, 0, SPR, SPR);
+      const core = g.createRadialGradient(m - 5, m - 5, 1, m, m, CORE);
+      core.addColorStop(0, "#ffffffdd");
+      core.addColorStop(0.45, color);
+      core.addColorStop(1, color);
+      g.beginPath();
+      g.arc(m, m, CORE, 0, Math.PI * 2);
+      g.fillStyle = core;
+      g.fill();
+      sprites.set(color, c);
+      return c;
     };
+    const drawNode = (n, hi) => {
+      const r = n.r * (n.sc || 1), R = (r * SPR) / 2 / CORE;
+      ctx.drawImage(sprite(n.color), n.x - R, n.y - R, R * 2, R * 2);
+      if (!n.fix && !n.bad) return;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      ctx.save();
+      if (n.fix) ctx.setLineDash([3, 2]);
+      ctx.strokeStyle = n.bad ? "#d00" : colFg;
+      ctx.lineWidth = n.fix ? 2.5 : hi ? 2.5 : 2;
+      ctx.stroke();
+      ctx.restore();
+    };
+    // 선은 가리키는 쪽 노드의 색으로, 색마다 한 번에 그려요.
+    const linksByColor = new Map();
+    for (const l of L) {
+      if (!linksByColor.has(l.s.color)) linksByColor.set(l.s.color, []);
+      linksByColor.get(l.s.color).push(l);
+    }
+    let lastFocused = null, focusAt = 0;
 
     const draw = () => {
+      // 노드 크기를 목표 쪽으로 조금씩 옮겨요. 올린 노드는 크게, 이웃은 조금 크게, 나머지는 천천히 숨쉬어요.
+      if (!calm) {
+        const now = performance.now() / 1000;
+        const nbs = focused ? new Set(adjNodes.get(focused.id)) : null;
+        for (let i = 0; i < N.length; i++) {
+          const n = N[i];
+          const goal = n === focused ? 1.6 : nbs?.has(n) ? 1.25 : 1 + Math.sin(now * 1.3 + i * 2.399) * 0.08;
+          n.sc = (n.sc || 1) + (goal - (n.sc || 1)) * 0.18;
+        }
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
       ctx.translate(cam.x, cam.y);
       ctx.scale(cam.s, cam.s);
 
-      // 기본 선 한 번에 그리기
-      ctx.beginPath();
-      for (let i = 0; i < L.length; i++) {
-        const l = L[i];
-        ctx.moveTo(l.s.x, l.s.y);
-        ctx.lineTo(l.t.x, l.t.y);
+      // 기본 선
+      ctx.lineWidth = 0.8;
+      ctx.globalAlpha = focused ? 0.06 : 0.3;
+      for (const [color, ls] of linksByColor) {
+        ctx.beginPath();
+        for (let i = 0; i < ls.length; i++) {
+          ctx.moveTo(ls[i].s.x, ls[i].s.y);
+          ctx.lineTo(ls[i].t.x, ls[i].t.y);
+        }
+        ctx.strokeStyle = color;
+        ctx.stroke();
       }
-      ctx.strokeStyle = colMuted;
-      ctx.lineWidth = 1;
-      ctx.globalAlpha = focused ? 0.08 : 0.35;
-      ctx.stroke();
 
       // 기본 노드와 라벨
       ctx.globalAlpha = focused ? 0.14 : 1;
@@ -595,9 +632,35 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
           ctx.moveTo(l.s.x, l.s.y);
           ctx.lineTo(l.t.x, l.t.y);
         }
-        ctx.strokeStyle = colFg;
+        ctx.strokeStyle = focused.color;
+        ctx.globalAlpha = 0.75;
         ctx.lineWidth = 1.5;
         ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        if (!calm) {
+          const now = performance.now();
+          if (focused !== lastFocused) { lastFocused = focused; focusAt = now; }
+          // 올린 노드에서 물결 고리가 퍼져요.
+          const rr = focused.r * (focused.sc || 1);
+          for (const off of [0, 0.5]) {
+            const p = ((now - focusAt) / 1600 + off) % 1;
+            ctx.beginPath();
+            ctx.arc(focused.x, focused.y, rr + p * 36, 0, Math.PI * 2);
+            ctx.strokeStyle = focused.color;
+            ctx.globalAlpha = (1 - p) * 0.55;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+          // 링크 방향(가리키는 쪽 → 가리켜지는 쪽)으로 빛나는 점이 흘러가요.
+          const spr = sprite(focused.color);
+          for (let i = 0; i < hLinks.length; i++) {
+            const l = hLinks[i], p = (now / 1400 + i * 0.17) % 1;
+            const x = l.s.x + (l.t.x - l.s.x) * p, y = l.s.y + (l.t.y - l.s.y) * p;
+            ctx.drawImage(spr, x - 6, y - 6, 12, 12);
+          }
+        }
 
         const hNodes = adjNodes.get(focused.id) || [];
         for (let i = 0; i < hNodes.length; i++) drawNode(hNodes[i], true);
@@ -617,13 +680,16 @@ function useGraph(canvasRef, tipRef, data, onOpen, onPinChange, unpinRef) {
     };
     // 자리를 잡은 뒤에도 노드가 제자리 둘레를 천천히 떠다녀요. 물리 계산 없이 위치만 흔들어서 CPU 를 거의 안 써요.
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    let idleRaf = 0, idleStart = 0;
+    let idleRaf = 0, idleStart = 0, idleLast = 0;
     const idle = (now) => {
       idleRaf = requestAnimationFrame(idle);
-      if (!canvas.offsetParent) return; // 패널이 숨으면 쉬어요
+      if (!canvas.offsetParent || document.hidden) return; // 패널이 숨으면 쉬어요
+      // 천천히 떠다니는 움직임은 초당 24번만 그려도 부드러워요. 마우스를 올렸을 때만 초당 60번 그려요.
+      if (!focused && now - idleLast < 41) return;
+      idleLast = now;
       if (!idleStart) idleStart = now;
       const t = now / 1000;
-      const amp = 3 * Math.min(1, (now - idleStart) / 1000); // 처음 1초는 흔들림을 서서히 키워 툭 튀지 않아요
+      const amp = 6 * Math.min(1, (now - idleStart) / 1000); // 처음 1초는 흔들림을 서서히 키워 툭 튀지 않아요
       for (let i = 0; i < N.length; i++) {
         const n = N[i];
         if (n.fix || n === dragging) continue;
@@ -841,26 +907,42 @@ function MapPanel({ host }) {
   for (const n of data.nodes) counts[n.kind] = (counts[n.kind] || 0) + 1;
   const section = (type) => {
     const list = data.issues.filter((i) => i.type === type);
-    return h("details", { key: type, open: type !== "orphan" || list.length < 15 },
-      h("summary", null, `${ISSUE_TYPES[type]} (${list.length})`),
+    return h("details", { key: type, className: "km-issue", open: list.length > 0 && (type !== "orphan" || list.length < 15) },
+      h("summary", null, ISSUE_TYPES[type], h("span", { className: "km-count" + (list.length ? " bad" : "") }, list.length || "✓")),
       h("ul", null, list.length ? list.slice(0, 300).map((i) =>
         h("li", { key: i.key, title: i.path, onClick: () => open(i.path) }, fresh.has(i.key) ? h("span", { className: "km-new" }, "새") : null, i.text)
       ) : h("li", { className: "km-none" }, "없어요")));
   };
+  const maxCount = Math.max(...Object.values(counts));
+  const stat = (label, value, tone) => h("div", { className: "km-stat" + (tone ? " " + tone : "") }, h("b", null, value), h("span", null, label));
   return h("div", { className: "km-root" },
     h("aside", { className: "km-side" },
-      h("h2", null, `지식 ${data.nodes.length}개, 연결 ${data.links.length}개`),
-      h("div", { className: "km-meta" }, "점을 누르면 파일이 열려요. 점을 끌면 그 자리에 고정되고, 우클릭하면 고정이 풀려요. 빈 곳을 끌면 화면이 옮겨지고, 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
-      h("div", { className: "km-meta" }, `${new Date(data.scannedAt).toLocaleString()} 점검 (${data.ms} ms). 님블을 열 때와 10분마다 자동으로 돌아요.`),
-      h("button", { onClick: refresh, disabled: busy }, busy ? "점검하는 중..." : "지금 다시 점검"),
-      pinnedCount ? h("button", { onClick: () => unpinRef.current?.(), style: { marginLeft: "6px" } }, `고정 풀기 (${pinnedCount})`) : null,
-      ai && data.issues.length ? h("button", {
-        disabled: sent,
-        onClick: () => { setSent(true); reportIssues(data).catch((e) => { console.error("[Knowledge Map] 보고 실패", e); setSent(false); }); },
-      }, sent ? "님블에 보냈어요" : `문제 ${data.issues.length}건 고쳐 달라고 보내기`) : null,
+      h("header", { className: "km-head" },
+        h("h2", null, "Knowledge Map"),
+        h("div", { className: "km-meta" }, `${new Date(data.scannedAt).toLocaleString()} 점검 · ${data.ms} ms`)),
+      h("div", { className: "km-stats" },
+        stat("지식", data.nodes.length),
+        stat("연결", data.links.length),
+        stat("문제", data.issues.length, data.issues.length ? "bad" : "ok")),
+      h("div", { className: "km-actions" },
+        h("button", { className: "km-btn", onClick: refresh, disabled: busy }, busy ? h("span", { className: "km-spin" }) : "↻", busy ? " 점검하는 중" : " 다시 점검"),
+        pinnedCount ? h("button", { className: "km-btn", onClick: () => unpinRef.current?.() }, `📌 고정 풀기 ${pinnedCount}`) : null,
+        ai && data.issues.length ? h("button", {
+          className: "km-btn primary",
+          disabled: sent,
+          onClick: () => { setSent(true); reportIssues(data).catch((e) => { console.error("[Knowledge Map] 보고 실패", e); setSent(false); }); },
+        }, sent ? "✓ 님블에 보냈어요" : `✦ 문제 ${data.issues.length}건 고쳐 달라고 보내기`) : null),
+      h("h3", null, "종류"),
       h("ul", { className: "km-legend" }, Object.entries(KINDS).filter(([k]) => counts[k]).map(([k, v]) =>
-        h("li", { key: k }, h("i", { style: { background: v.color } }), `${v.label} ${counts[k]}`))),
-      Object.keys(ISSUE_TYPES).map(section)),
+        h("li", { key: k, style: { "--c": v.color } },
+          h("i"), h("span", null, v.label), h("b", null, counts[k]),
+          h("em", { style: { width: (counts[k] / maxCount) * 100 + "%" } })))),
+      h("h3", null, "점검"),
+      Object.keys(ISSUE_TYPES).map(section),
+      h("details", { className: "km-help" },
+        h("summary", null, "다루는 법"),
+        h("p", null, "점을 누르면 파일이 열려요. 점을 끌면 그 자리에 고정되고, 우클릭하면 고정이 풀려요. 빈 곳을 끌면 화면이 옮겨지고, 휠로 확대하고, 두 번 누르면 전체를 맞춰요."),
+        h("p", null, "님블을 열 때와 10분마다 자동으로 점검해요."))),
     h("canvas", { ref: svgRef, className: "km-graph" }),
     h("div", { ref: tipRef, className: "km-tip" }));
 }
